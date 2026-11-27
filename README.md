@@ -1,1 +1,55 @@
 # rollout
+
+Run an ordered release in batches and resume it after a restart. Each batch can have multiple actions, per-target checkpoints, a precheck, an observation window and a health gate. A rejected gate can pause, undo the current batch and pause, or undo it and end the run.
+
+## Starting a release
+
+The application supplies a store for one release slot and callbacks for the business operations. Here a transaction stages a version for every target in a batch. The caller supplies a health sampler that returns Pass, Pending or Reject.
+
+```go
+type Tx interface {
+    SetVersion(name, version string) error
+}
+
+func release(ctx context.Context, store rollout.Store[string, string, Tx],
+    sample rollout.Hook[string, string, Tx]) error {
+    apply := func(_ context.Context, s rollout.State[string, string], _ *string) (rollout.Result[Tx], error) {
+        return rollout.Result[Tx]{Verdict: rollout.Pass, Write: func(tx Tx) error {
+            for _, name := range s.Current().Targets {
+                if err := tx.SetVersion(name, s.Data); err != nil {
+                    return err
+                }
+            }
+            return nil
+        }}, nil
+    }
+    engine, err := rollout.New(store, rollout.Hooks[string, string, Tx]{
+        Apply: apply, Sample: sample,
+    }, rollout.Options{})
+    if err != nil {
+        return err
+    }
+    plan := rollout.Plan[string]{Batches: []rollout.Batch[string]{
+        {Targets: []string{"canary"}, Window: time.Minute},
+        {Targets: []string{"east", "west"}, Window: time.Minute},
+    }}
+    if err := engine.Start(ctx, plan, "2.0"); err != nil {
+        return err
+    }
+    return engine.Run(ctx)
+}
+```
+
+Construct a fresh engine with the same store and hooks to resume. Call Run to serve the slot until its context ends, Poll to drive it until it needs input, or Step to execute one transition. Status loads a detached checkpoint including the current action, target, time and reason. Advance releases a manual start or a paused batch. Abort records cancellation intent and runs the optional cleanup hook. The [runnable example](engine_test.go) includes a transaction store.
+
+## Checkpoints and side effects
+
+Store.Load returns a private snapshot and a commit function bound to the revision it read. The commit must compare that revision, run the optional business write, persist the new checkpoint and commit them together. A stale writer or a failed transaction leaves both parts untouched. The empty slot uses a create-only commit. The application owns its storage format and the lifetime of completed records.
+
+For an external command, return Dispatch with Pass and supply a Confirm hook. The engine commits the intent before sending. A missing acknowledgement calls Confirm with the same State.Invocation() key. Confirm can inspect the receiver and report Pass, Pending or Reject. Applications that call a receiver directly inside a hook must make those calls idempotent under the invocation key. A crash can happen after a remote call returns and before its receipt commits. Multiple processes can execute the same unconfirmed hook. Use transactional Write for local effects and fence external writers at the receiver when ownership can change. A hook error leaves its checkpoint eligible for retry. Return Reject for a definitive negative decision. A failed rollback or abort cleanup retains its intent for the next poll.
+
+Plan.StartAt delays execution and ManualStart requires explicit release. Zero Window samples immediately. Zero action Timeout waits indefinitely. Pending at a health gate waits up to Grace after the observation window; Hold exempts an external prerequisite from an action timeout. RollbackPerTarget checkpoints rollback separately for each target in plan order. Data holds application-specific recovery information and diagnostics. The engine commits changes to Data on transitions, or on a waiting result with Changed set. Hooks must treat the supplied state as read-only and limit mutations to the data argument.
+
+The default failure policy pauses. Advance retries that batch unless SkipOnResume accepts it and proceeds. The clock, poll interval, ownership predicate and retry error handler are configurable. A nil error handler makes Run return a poll error. Cancellation stops the polling timer and leaves the checkpoint available to the next runner.
+
+A sampler can use Threshold.Compare to compare categorized failure counts over unequal windows, with additive slack and a minimum sample count. Schedule keeps future requests in a shared revision-checked list when several operations compete for the same slot. Reserve adds one request per ID, Fire claims each due start and records its outcome, and Cancel removes a reservation. If the receiver cannot acknowledge a dispatch, the claim stays visible for reconciliation.
