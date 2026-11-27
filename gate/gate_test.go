@@ -1,4 +1,4 @@
-package rollout_test
+package gate_test
 
 import (
 	"errors"
@@ -8,13 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djylb/rollout"
+	"github.com/djylb/rollout/gate"
 )
 
 func TestThreshold(t *testing.T) {
-	g := rollout.Threshold{Factor: 2, Slack: 1, MinSamples: 5}
-	b := rollout.Counts{Values: map[string]int{"a": 1}, Window: time.Minute}
-	a := rollout.Counts{Values: map[string]int{"a": 6}, Window: 2 * time.Minute}
+	g := gate.Threshold{Factor: 2, Slack: 1, MinSamples: 5}
+	b := gate.Tally{Values: map[string]int{"a": 1}, Window: time.Minute}
+	a := gate.Tally{Values: map[string]int{"a": 6}, Window: 2 * time.Minute}
 	c, err := g.Compare(b, a)
 	if err != nil || !c.LowSamples || len(c.Regressions) != 0 {
 		t.Fatal(c, err)
@@ -31,15 +31,15 @@ func TestThreshold(t *testing.T) {
 		t.Fatal(c, err)
 	}
 	a.Values["a"] = -1
-	if _, err = g.Compare(b, a); !errors.Is(err, rollout.ErrInvalid) {
+	if _, err = g.Compare(b, a); !errors.Is(err, gate.ErrInvalid) {
 		t.Fatal(err)
 	}
 }
 
 func ExampleThreshold_Compare() {
-	g := rollout.Threshold{Factor: 2, Slack: 1}
-	before := rollout.Counts{Values: map[string]int{"timeout": 2}, Window: time.Minute}
-	after := rollout.Counts{Values: map[string]int{"timeout": 12}, Window: 2 * time.Minute}
+	g := gate.Threshold{Factor: 2, Slack: 1}
+	before := gate.Tally{Values: map[string]int{"timeout": 2}, Window: time.Minute}
+	after := gate.Tally{Values: map[string]int{"timeout": 12}, Window: 2 * time.Minute}
 	report, err := g.Compare(before, after)
 	fmt.Println(report.Regressions, err)
 	// Output: [timeout failures 6 against 2 before] <nil>

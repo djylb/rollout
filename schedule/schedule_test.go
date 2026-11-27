@@ -1,4 +1,4 @@
-package rollout_test
+package schedule_test
 
 import (
 	"context"
@@ -8,14 +8,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/djylb/rollout"
+	"github.com/djylb/rollout/schedule"
 )
 
+var errRefused = errors.New("write refused")
+
 func TestScheduleReceipts(t *testing.T) {
-	type entry = rollout.Reservation[int]
+	type entry = schedule.Entry[int]
 	var list []entry
 	saves, fail := 0, 0
-	q := rollout.Schedule[int](func(context.Context) ([]entry, func(context.Context, []entry) error, error) {
+	q := schedule.Scheduler[int]{Store: schedule.LoadFunc[int](func(context.Context) ([]entry, schedule.ReplaceFunc[int], error) {
 		rev := saves
 		return slices.Clone(list), func(_ context.Context, next []entry) error {
 			saves++
@@ -25,16 +27,19 @@ func TestScheduleReceipts(t *testing.T) {
 			list = next
 			return nil
 		}, nil
-	})
+	})}
 	ctx := t.Context()
 	at := time.Unix(100, 0)
-	if err := q.Reserve(ctx, "x", at, 1, true); err != nil || len(list) != 0 {
+	if err := q.CheckReserve(ctx, "x"); err != nil || len(list) != 0 {
 		t.Fatal(err)
 	}
-	if err := q.Reserve(ctx, "x", at, 1, false); err != nil {
+	if err := q.Reserve(ctx, "x", at, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.Reserve(ctx, "x", at, 2, false); !errors.Is(err, rollout.ErrActive) {
+	if err := q.Reserve(ctx, "x", at, 2); !errors.Is(err, schedule.ErrExists) {
+		t.Fatal(err)
+	}
+	if err := q.CheckReserve(ctx, "x"); !errors.Is(err, schedule.ErrExists) {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -50,7 +55,7 @@ func TestScheduleReceipts(t *testing.T) {
 	if err := q.Fire(ctx, at, start); !errors.Is(err, errRefused) || calls != 1 {
 		t.Fatal(err)
 	}
-	if list[0].Claim == "" || list[0].Error == "" {
+	if list[0].Claim == "" || list[0].LastError == "" {
 		t.Fatal(list)
 	}
 	if err := q.Fire(ctx, at, start); err != nil || calls != 1 {
@@ -65,30 +70,30 @@ func TestScheduleReceipts(t *testing.T) {
 	checkScheduledFailure(ctx, t, q, at, &list)
 }
 
-func checkScheduledFailure(ctx context.Context, t *testing.T, q rollout.Schedule[int], at time.Time, list *[]rollout.Reservation[int]) {
+func checkScheduledFailure(ctx context.Context, t *testing.T, q schedule.Scheduler[int], at time.Time, list *[]schedule.Entry[int]) {
 	t.Helper()
 	for _, id := range []string{"a", "b"} {
-		if err := q.Reserve(ctx, id, at, 1, false); err != nil {
+		if err := q.Reserve(ctx, id, at, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := q.Fire(ctx, at, func(_ context.Context, e rollout.Reservation[int]) error {
+	if err := q.Fire(ctx, at, func(_ context.Context, e schedule.Entry[int]) error {
 		if e.ID == "a" {
 			return errRefused
 		}
 		return nil
-	}); err != nil || len(*list) != 1 || (*list)[0].Error != errRefused.Error() {
+	}); err != nil || len(*list) != 1 || (*list)[0].LastError != errRefused.Error() {
 		t.Fatal(list, err)
 	}
 }
 
-func ExampleSchedule_Fire() {
-	type entry = rollout.Reservation[string]
+func ExampleScheduler_Fire() {
+	type entry = schedule.Entry[string]
 	// This example has one writer. A database compares the revision in its
 	// transaction when saving concurrent reservations.
 	var list []entry
 	var revision int
-	q := rollout.Schedule[string](func(context.Context) ([]entry, func(context.Context, []entry) error, error) {
+	q := schedule.Scheduler[string]{Store: schedule.LoadFunc[string](func(context.Context) ([]entry, schedule.ReplaceFunc[string], error) {
 		read := revision
 		return slices.Clone(list), func(_ context.Context, next []entry) error {
 			if read != revision {
@@ -98,10 +103,10 @@ func ExampleSchedule_Fire() {
 			revision++
 			return nil
 		}, nil
-	})
+	})}
 	ctx := context.Background()
 	at := time.Unix(100, 0)
-	if err := q.Reserve(ctx, "nightly", at, "release-2", false); err != nil {
+	if err := q.Reserve(ctx, "nightly", at, "release-2"); err != nil {
 		panic(err)
 	}
 	err := q.Fire(ctx, at, func(_ context.Context, e entry) error {

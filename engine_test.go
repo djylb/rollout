@@ -16,9 +16,17 @@ import (
 )
 
 type state = rollout.State[string, int]
-type result = rollout.Result[*[]string]
-type hooks = rollout.Hooks[string, int, *[]string]
-type engine = rollout.Engine[string, int, *[]string]
+type result = rollout.Result
+type hooks = rollout.Hooks[string, int]
+type engine = rollout.Engine[string, int]
+
+// draftKey carries the journal's draft log to a Write, as a store passes its
+// business transaction.
+type draftKey struct{}
+
+func draft(ctx context.Context) *[]string {
+	return ctx.Value(draftKey{}).(*[]string) //nolint:forcetypeassert // Only journal sets it.
+}
 
 var errRefused = errors.New("write refused")
 
@@ -32,7 +40,7 @@ type journal struct {
 	refuse bool
 }
 
-func (j *journal) Load(_ context.Context) (state, rollout.Commit[string, int, *[]string], error) {
+func (j *journal) Load(_ context.Context) (state, rollout.Commit[string, int], error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	var s state
@@ -42,7 +50,7 @@ func (j *journal) Load(_ context.Context) (state, rollout.Commit[string, int, *[
 		}
 	}
 	rev := j.rev
-	return s, func(ctx context.Context, next state, write func(*[]string) error) error {
+	return s, func(ctx context.Context, next state, write func(context.Context) error) error {
 		j.mu.Lock()
 		defer j.mu.Unlock()
 		if err := ctx.Err(); err != nil {
@@ -53,7 +61,7 @@ func (j *journal) Load(_ context.Context) (state, rollout.Commit[string, int, *[
 		}
 		draft := slices.Clone(j.log)
 		if write != nil {
-			if err := write(&draft); err != nil {
+			if err := write(context.WithValue(ctx, draftKey{}, &draft)); err != nil {
 				return err
 			}
 		}
@@ -70,7 +78,8 @@ func (j *journal) Load(_ context.Context) (state, rollout.Commit[string, int, *[
 }
 
 func record(_ context.Context, s state, _ *int) (result, error) {
-	return result{Verdict: rollout.Pass, Write: func(log *[]string) error {
+	return result{Verdict: rollout.Pass, Write: func(ctx context.Context) error {
+		log := draft(ctx)
 		*log = append(*log, fmt.Sprintf("%s %s", s.Phase, s.Current().Targets[s.Target]))
 		return nil
 	}}, nil
@@ -78,7 +87,7 @@ func record(_ context.Context, s state, _ *int) (result, error) {
 
 func pass(context.Context, state, *int) (result, error) { return result{Verdict: rollout.Pass}, nil }
 
-func newEngine(t *testing.T, j *journal, h hooks, o rollout.Options) *engine {
+func newEngine(t *testing.T, j *journal, h hooks, o rollout.Config) *engine {
 	t.Helper()
 	e, err := rollout.New(j, h, o)
 	if err != nil {
@@ -129,7 +138,7 @@ func TestRestartAtEveryCheckpoint(t *testing.T) {
 	ctx := t.Context()
 	j := new(journal)
 	clk := timeshim.NewFake(time.Unix(100, 0))
-	o := rollout.Options{Clock: clk}
+	o := rollout.Config{Clock: clk}
 	good := false
 	h := hooks{Apply: record, Rollback: record, Sample: func(context.Context, state, *int) (result, error) {
 		if good {
@@ -137,7 +146,7 @@ func TestRestartAtEveryCheckpoint(t *testing.T) {
 		}
 		return result{Verdict: rollout.Reject, Reason: "unhealthy"}, nil
 	}}
-	b := rollout.Batch[string]{Targets: []string{"a", "b"}, Actions: []rollout.Action{{Name: "install", PerTarget: true}}, Window: time.Minute, OnFailure: rollout.RollbackAndPause, RollbackPerTarget: true}
+	b := rollout.Batch[string]{Targets: []string{"a", "b"}, Actions: []rollout.Action{{Name: "install", Scope: rollout.PerTarget}}, Window: time.Minute, OnFailure: rollout.RollbackAndPause, RollbackScope: rollout.PerTarget}
 	p := rollout.Plan[string]{Batches: []rollout.Batch[string]{b}, StartAt: clk.Now().Add(time.Hour)}
 	e := newEngine(t, j, h, o)
 	startOnce(ctx, t, e, p)
@@ -174,7 +183,7 @@ func TestRestartAtEveryCheckpoint(t *testing.T) {
 	clk.Advance(time.Minute)
 	step(rollout.Done, 0, true)
 	step(rollout.Done, 0, false)
-	if want := []string{"apply a", "apply b", "rollback a", "rollback b", "apply a", "apply b"}; !slices.Equal(j.log, want) {
+	if want := []string{"applying a", "applying b", "rolling_back a", "rolling_back b", "applying a", "applying b"}; !slices.Equal(j.log, want) {
 		t.Fatal(j.log)
 	}
 }
@@ -186,7 +195,7 @@ func TestReplayAndAbort(t *testing.T) {
 		keys = append(keys, s.Invocation())
 		return record(ctx, s, d)
 	}, Sample: pass, Cancel: func(context.Context, state, *int) (result, error) { return result{}, errRefused }}
-	e := newEngine(t, j, h, rollout.Options{})
+	e := newEngine(t, j, h, rollout.Config{})
 	ctx := t.Context()
 	p := rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}}}}
 	if err := e.Start(ctx, p, 0); err != nil {
@@ -207,7 +216,7 @@ func TestReplayAndAbort(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.Cancel = record
-	e = newEngine(t, j, h, rollout.Options{})
+	e = newEngine(t, j, h, rollout.Config{})
 	if err := e.Poll(ctx); err != nil || status(t.Context(), t, e).Phase != rollout.Aborted {
 		t.Fatal(err)
 	}
@@ -229,7 +238,7 @@ func TestWaitsAndFailurePolicies(t *testing.T) {
 		}, Sample: func(context.Context, state, *int) (result, error) {
 			return result{Verdict: rollout.Pending, Reason: "insufficient samples"}, nil
 		}, Rollback: pass}
-		e := newEngine(t, j, h, rollout.Options{Clock: clk})
+		e := newEngine(t, j, h, rollout.Config{Clock: clk})
 		b := rollout.Batch[string]{Targets: []string{"a"}, Actions: []rollout.Action{{Name: "install", Timeout: time.Minute}}, Window: time.Second, Grace: time.Second, OnFailure: rollout.RollbackAndEnd}
 		if err := e.Start(t.Context(), rollout.Plan[string]{Batches: []rollout.Batch[string]{b}}, 0); err != nil {
 			t.Fatal(err)
@@ -263,13 +272,13 @@ func TestWaitsAndFailurePolicies(t *testing.T) {
 
 func TestInvalidInputAndPrecheck(t *testing.T) {
 	j := new(journal)
-	if _, err := rollout.New(j, hooks{}, rollout.Options{}); !errors.Is(err, rollout.ErrInvalid) {
+	if _, err := rollout.New(j, hooks{}, rollout.Config{}); !errors.Is(err, rollout.ErrInvalid) {
 		t.Fatal(err)
 	}
 	h := hooks{Apply: pass, Sample: pass, Precheck: func(context.Context, state, *int) (result, error) {
 		return result{Verdict: rollout.Reject, Reason: "precondition"}, nil
 	}}
-	e := newEngine(t, j, h, rollout.Options{})
+	e := newEngine(t, j, h, rollout.Config{})
 	for _, b := range []rollout.Batch[string]{{}, {Targets: []string{"a"}, Window: -1}, {Targets: []string{"a"}, Actions: []rollout.Action{{}}}, {Targets: []string{"a"}, OnFailure: rollout.RollbackAndEnd}} {
 		if err := e.Start(t.Context(), rollout.Plan[string]{Batches: []rollout.Batch[string]{b}}, 0); !errors.Is(err, rollout.ErrInvalid) {
 			t.Fatal(err)
@@ -284,7 +293,7 @@ func TestInvalidInputAndPrecheck(t *testing.T) {
 	if err := e.Poll(t.Context()); err != nil || status(t.Context(), t, e).Phase != rollout.Done {
 		t.Fatal(err)
 	}
-	p := rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}, SkipOnResume: true}}}
+	p := rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}, OnResume: rollout.SkipBatch}}}
 	if err := e.Start(t.Context(), p, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +323,7 @@ func TestConcurrentRunners(t *testing.T) {
 		j := new(journal)
 		clk := timeshim.NewFake(time.Unix(100, 0))
 		var enabled bool
-		o := rollout.Options{Clock: clk, Enabled: func() bool { return enabled }, OnError: func(err error) {
+		o := rollout.Config{Clock: clk, Enabled: func() bool { return enabled }, OnError: func(err error) {
 			if !errors.Is(err, errRefused) {
 				t.Error(err)
 			}
@@ -353,7 +362,7 @@ func TestConcurrentRunners(t *testing.T) {
 func ExampleEngine() {
 	ctx := context.Background()
 	j := new(journal)
-	e, err := rollout.New(j, hooks{Apply: record, Sample: pass}, rollout.Options{})
+	e, err := rollout.New(j, hooks{Apply: record, Sample: pass}, rollout.Config{})
 	if err != nil {
 		panic(err)
 	}
@@ -369,12 +378,12 @@ func ExampleEngine() {
 		panic(err)
 	}
 	fmt.Println(s.Phase, j.log)
-	// Output: done [apply canary apply stable]
+	// Output: done [applying canary applying stable]
 }
 
 func TestManualStart(t *testing.T) {
 	j := new(journal)
-	e := newEngine(t, j, hooks{Apply: record, Sample: pass}, rollout.Options{})
+	e := newEngine(t, j, hooks{Apply: record, Sample: pass}, rollout.Config{})
 	for _, batches := range [][]rollout.Batch[string]{nil, {{Targets: []string{"a"}}}} {
 		p := rollout.Plan[string]{Batches: batches, ManualStart: true}
 		if err := e.Start(t.Context(), p, 0); err != nil {
@@ -395,7 +404,7 @@ func TestManualStart(t *testing.T) {
 func TestHookFailureAndCancellation(t *testing.T) {
 	j := new(journal)
 	h := hooks{Precheck: func(context.Context, state, *int) (result, error) { return result{Verdict: rollout.Skip}, nil }, Apply: record, Sample: pass}
-	e := newEngine(t, j, h, rollout.Options{})
+	e := newEngine(t, j, h, rollout.Config{})
 	p := rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}}}}
 	if err := e.Start(t.Context(), p, 0); err != nil {
 		t.Fatal(err)
@@ -405,9 +414,9 @@ func TestHookFailureAndCancellation(t *testing.T) {
 	}
 	h.Precheck = nil
 	h.Apply = func(context.Context, state, *int) (result, error) {
-		return result{Verdict: rollout.Pass, Write: func(log *[]string) error { *log = append(*log, "discard"); return errRefused }}, nil
+		return result{Verdict: rollout.Pass, Write: func(ctx context.Context) error { log := draft(ctx); *log = append(*log, "discard"); return errRefused }}, nil
 	}
-	e = newEngine(t, j, h, rollout.Options{})
+	e = newEngine(t, j, h, rollout.Config{})
 	if err := e.Start(t.Context(), p, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +441,7 @@ func TestDispatchLostAcknowledgement(t *testing.T) {
 		}
 		return result{Verdict: rollout.Pending}, nil
 	}, Sample: pass}
-	e := newEngine(t, j, h, rollout.Options{})
+	e := newEngine(t, j, h, rollout.Config{})
 	if err := e.Start(t.Context(), rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}}}}, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +457,7 @@ func TestDispatchLostAcknowledgement(t *testing.T) {
 		t.Fatal("lost intent", err)
 	}
 	j.refuse = false
-	e = newEngine(t, j, h, rollout.Options{})
+	e = newEngine(t, j, h, rollout.Config{})
 	if err := e.Poll(t.Context()); err != nil || sent != 1 || !status(t.Context(), t, e).InFlight {
 		t.Fatal(err)
 	}
@@ -462,7 +471,7 @@ func ExampleEngine_Advance() {
 	ctx := context.Background()
 	j := new(journal)
 	h := hooks{Apply: record, Sample: pass}
-	e, err := rollout.New(j, h, rollout.Options{})
+	e, err := rollout.New(j, h, rollout.Config{})
 	if err != nil {
 		panic(err)
 	}
@@ -471,7 +480,7 @@ func ExampleEngine_Advance() {
 		panic(err)
 	}
 	// A different process can release the same persisted plan.
-	resumed, err := rollout.New(j, h, rollout.Options{})
+	resumed, err := rollout.New(j, h, rollout.Config{})
 	if err != nil {
 		panic(err)
 	}
@@ -504,7 +513,7 @@ func TestStatusDuringApply(t *testing.T) {
 		}
 		return result{Verdict: rollout.Pass}, nil
 	}}
-	e = newEngine(t, j, h, rollout.Options{})
+	e = newEngine(t, j, h, rollout.Config{})
 	if err := e.Start(ctx, rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}}}}, 0); err != nil {
 		t.Fatal(err)
 	}

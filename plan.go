@@ -7,22 +7,29 @@ import (
 	"time"
 )
 
-// Phase names a durable checkpoint. The zero phase means there is no run.
+// Phase names a durable checkpoint. Values are stable snake_case strings
+// of the constant names.
 type Phase string
 
-// Durable phase values.
+// Idle is the zero phase: there is no run.
+const Idle Phase = ""
+
+// Phases of a run, in the order a run passes through them.
 const (
 	Awaiting    Phase = "awaiting" // Advance releases a manually started plan.
-	Idle        Phase = ""
 	Precheck    Phase = "precheck"
-	Applying    Phase = "apply"
-	Observing   Phase = "observe"
+	Applying    Phase = "applying"
+	Observing   Phase = "observing"
 	Paused      Phase = "paused"
-	RollingBack Phase = "rollback"
+	RollingBack Phase = "rolling_back"
 	Aborting    Phase = "aborting"
-	Aborted     Phase = "aborted"
-	RolledBack  Phase = "rolled_back"
-	Done        Phase = "done"
+)
+
+// Terminal phases. A new run may start from any of them.
+const (
+	Aborted    Phase = "aborted"
+	RolledBack Phase = "rolled_back"
+	Done       Phase = "done"
 )
 
 // Active reports whether the run still owns its slot, including a paused run.
@@ -41,26 +48,50 @@ const (
 	RollbackAndEnd
 )
 
-// Action is an ordered command. PerTarget checkpoints each target separately.
-// Timeout bounds Pending results; zero allows waiting indefinitely.
+// Scope sets how often a step is invoked and checkpointed.
+type Scope uint8
+
+// Step scopes.
+const (
+	// PerBatch invokes the step once for the whole batch.
+	PerBatch Scope = iota
+	// PerTarget invokes and checkpoints the step for each target in order;
+	// State.Target selects the current one.
+	PerTarget
+)
+
+// ResumePolicy determines what Advance does with a paused batch.
+type ResumePolicy uint8
+
+// Resume policies for a batch.
+const (
+	// Retry runs the paused batch again from its precheck.
+	Retry ResumePolicy = iota
+	// SkipBatch records operator acceptance and proceeds to the next batch.
+	SkipBatch
+)
+
+// Action is an ordered command. Timeout bounds Pending results; zero allows
+// waiting indefinitely.
 type Action struct {
-	Name      string
-	Timeout   time.Duration
-	PerTarget bool
+	Name    string
+	Timeout time.Duration
+	Scope   Scope
 }
 
 // Batch describes one independently gated group. With no Actions, the engine
 // invokes Apply once for the group. Window starts after all actions finish.
 // Grace allows a pending health sample additional time after Window.
+// RollbackScope sets how the Rollback hook is invoked.
 type Batch[T any] struct {
-	Name              string
-	Targets           []T
-	Actions           []Action
-	Window            time.Duration
-	Grace             time.Duration
-	OnFailure         FailurePolicy
-	SkipOnResume      bool
-	RollbackPerTarget bool
+	Name          string
+	Targets       []T
+	Actions       []Action
+	Window        time.Duration
+	Grace         time.Duration
+	OnFailure     FailurePolicy
+	OnResume      ResumePolicy
+	RollbackScope Scope
 }
 
 // Plan executes batches in order. StartAt optionally defers the first precheck.
@@ -73,20 +104,20 @@ type Plan[T any] struct {
 
 // Errors that a caller can distinguish with errors.Is.
 var (
-	ErrCleanup   = errors.New("rollout cleanup failed")
-	ErrActive    = errors.New("rollout already active")
-	ErrNotPaused = errors.New("rollout is not paused")
-	ErrInvalid   = errors.New("invalid rollout")
+	ErrCleanup   = errors.New("rollout: cleanup failed")
+	ErrActive    = errors.New("rollout: run already active")
+	ErrNotPaused = errors.New("rollout: run is not paused")
+	ErrInvalid   = errors.New("rollout: invalid argument")
 )
 
 // Validate checks the plan without invoking any hooks.
 func (p Plan[T]) Validate() error {
 	for i, b := range p.Batches {
-		if len(b.Targets) == 0 || b.Window < 0 || b.Grace < 0 || b.OnFailure > RollbackAndEnd {
+		if len(b.Targets) == 0 || b.Window < 0 || b.Grace < 0 || b.OnFailure > RollbackAndEnd || b.OnResume > SkipBatch || b.RollbackScope > PerTarget {
 			return fmt.Errorf("%w: batch %d", ErrInvalid, i)
 		}
 		for j, a := range b.Actions {
-			if a.Name == "" || a.Timeout < 0 {
+			if a.Name == "" || a.Timeout < 0 || a.Scope > PerTarget {
 				return fmt.Errorf("%w: batch %d action %d", ErrInvalid, i, j)
 			}
 		}

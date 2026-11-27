@@ -7,14 +7,18 @@ Run an ordered release in batches and resume it after a restart. Each batch can 
 The application supplies a store for one release slot and callbacks for the business operations. Here a transaction stages a version for every target in a batch. The caller supplies a health sampler that returns Pass, Pending or Reject.
 
 ```go
+// txKey is how this application's store hands its transaction to Write.
+type txKey struct{}
+
 type Tx interface {
     SetVersion(name, version string) error
 }
 
-func release(ctx context.Context, store rollout.Store[string, string, Tx],
-    sample rollout.Hook[string, string, Tx]) error {
-    apply := func(_ context.Context, s rollout.State[string, string], _ *string) (rollout.Result[Tx], error) {
-        return rollout.Result[Tx]{Verdict: rollout.Pass, Write: func(tx Tx) error {
+func release(ctx context.Context, store rollout.Store[string, string],
+    sample rollout.Hook[string, string]) error {
+    apply := func(_ context.Context, s rollout.State[string, string], _ *string) (rollout.Result, error) {
+        return rollout.Result{Verdict: rollout.Pass, Write: func(ctx context.Context) error {
+            tx := ctx.Value(txKey{}).(Tx)
             for _, name := range s.Current().Targets {
                 if err := tx.SetVersion(name, s.Data); err != nil {
                     return err
@@ -23,9 +27,9 @@ func release(ctx context.Context, store rollout.Store[string, string, Tx],
             return nil
         }}, nil
     }
-    engine, err := rollout.New(store, rollout.Hooks[string, string, Tx]{
+    engine, err := rollout.New(store, rollout.Hooks[string, string]{
         Apply: apply, Sample: sample,
-    }, rollout.Options{})
+    }, rollout.Config{})
     if err != nil {
         return err
     }
@@ -44,12 +48,16 @@ Construct a fresh engine with the same store and hooks to resume. Call Run to se
 
 ## Checkpoints and side effects
 
-Store.Load returns a private snapshot and a commit function bound to the revision it read. The commit must compare that revision, run the optional business write, persist the new checkpoint and commit them together. A stale writer or a failed transaction leaves both parts untouched. The empty slot uses a create-only commit. The application owns its storage format and the lifetime of completed records.
+Store.Load returns a private snapshot and a commit function bound to the revision it read. The commit must compare that revision, run the optional business write, persist the new checkpoint and commit them together. The store passes Write a context through which the application reaches its own transaction, so the engine never sees the transaction type. A stale writer or a failed transaction leaves both parts untouched. The empty slot uses a create-only commit. The application owns its storage format and the lifetime of completed records.
 
 For an external command, return Dispatch with Pass and supply a Confirm hook. The engine commits the intent before sending. A missing acknowledgement calls Confirm with the same State.Invocation() key. Confirm can inspect the receiver and report Pass, Pending or Reject. Applications that call a receiver directly inside a hook must make those calls idempotent under the invocation key. A crash can happen after a remote call returns and before its receipt commits. Multiple processes can execute the same unconfirmed hook. Use transactional Write for local effects and fence external writers at the receiver when ownership can change. A hook error leaves its checkpoint eligible for retry. Return Reject for a definitive negative decision. A failed rollback or abort cleanup retains its intent for the next poll.
 
-Plan.StartAt delays execution and ManualStart requires explicit release. Zero Window samples immediately. Zero action Timeout waits indefinitely. Pending at a health gate waits up to Grace after the observation window; Hold exempts an external prerequisite from an action timeout. RollbackPerTarget checkpoints rollback separately for each target in plan order. Data holds application-specific recovery information and diagnostics. The engine commits changes to Data on transitions, or on a waiting result with Changed set. Hooks must treat the supplied state as read-only and limit mutations to the data argument.
+Plan.StartAt delays execution and ManualStart requires explicit release. Zero Window samples immediately. Zero action Timeout waits indefinitely. Pending at a health gate waits up to Grace after the observation window; Hold exempts an external prerequisite from an action timeout. An action or a batch's RollbackScope set to PerTarget checkpoints that step separately for each target in plan order. Data holds application-specific recovery information and diagnostics. The engine commits changes to Data on transitions, or on a waiting result with Changed set. Hooks must treat the supplied state as read-only and limit mutations to the data argument.
 
-The default failure policy pauses. Advance retries that batch unless SkipOnResume accepts it and proceeds. The clock, poll interval, ownership predicate and retry error handler are configurable. A nil error handler makes Run return a poll error. Cancellation stops the polling timer and leaves the checkpoint available to the next runner.
+The default failure policy pauses. Advance retries that batch unless its OnResume is SkipBatch, which accepts it and proceeds. The clock, poll interval, ownership predicate (Config.Enabled, checked by Poll and Run before every step) and retry error handler are configurable. A nil error handler makes Run return a poll error. Cancellation stops the polling timer and leaves the checkpoint available to the next runner.
 
-A sampler can use Threshold.Compare to compare categorized failure counts over unequal windows, with additive slack and a minimum sample count. Schedule keeps future requests in a shared revision-checked list when several operations compete for the same slot. Reserve adds one request per ID, Fire claims each due start and records its outcome, and Cancel removes a reservation. If the receiver cannot acknowledge a dispatch, the claim stays visible for reconciliation.
+## Optional helpers
+
+Package `rollout/gate` is a helper for samplers: `Threshold.Compare` compares categorized failure counts over unequal windows, with additive slack and a minimum sample count.
+
+Package `rollout/schedule` keeps future starts in a shared revision-checked list when several operations compete for the same slot. A `Scheduler` works over a `Store` (or a `LoadFunc`). `Reserve` adds one entry per ID and `CheckReserve` reports whether it would succeed, `Fire` claims each due start and records its outcome, and `Cancel` removes an entry. If the receiver cannot acknowledge a dispatch, the claim and its `LastError` stay visible for reconciliation.
