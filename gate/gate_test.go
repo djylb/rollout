@@ -41,6 +41,10 @@ func ExampleThreshold_Compare() {
 	before := gate.Tally{Values: map[string]int{"timeout": 2}, Window: time.Minute}
 	after := gate.Tally{Values: map[string]int{"timeout": 12}, Window: 2 * time.Minute}
 	report, err := g.Compare(before, after)
-	fmt.Println(report.Regressions, err)
-	// Output: [timeout failures 6 against 2 before] <nil>
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(report.Regressions)
+	// Output: [timeout failures 6 against 2 before]
 }
