@@ -150,12 +150,12 @@ type Invocation struct {
 }
 
 // Invocation returns the identity shared by a command and its confirmation.
-func (s State[T, D]) Invocation() Invocation {
+func (s *State[T, D]) Invocation() Invocation {
 	return Invocation{RunID: s.RunID, Phase: s.Phase, Attempt: s.Attempt, Batch: s.Batch, Action: s.Action, Target: s.Target}
 }
 
 // Current returns the active batch, or the zero batch after the final gate.
-func (s State[T, D]) Current() Batch[T] {
+func (s *State[T, D]) Current() Batch[T] {
 	if s.Batch < 0 || s.Batch >= len(s.Plan.Batches) {
 		return Batch[T]{}
 	}
@@ -163,7 +163,7 @@ func (s State[T, D]) Current() Batch[T] {
 }
 
 // Command returns the current apply action (its name defaults to "apply").
-func (s State[T, D]) Command() Action {
+func (s *State[T, D]) Command() Action {
 	b := s.Current()
 	if len(b.Actions) == 0 {
 		return Action{Name: "apply"}
