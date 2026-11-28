@@ -15,6 +15,12 @@ import (
 	"github.com/djylb/timeshim"
 )
 
+const (
+	installAction = "install"
+	precheckCall  = "precheck"
+	applyCall     = "apply"
+)
+
 type state = rollout.State[string, int]
 type result = rollout.Result
 type hooks = rollout.Hooks[string, int]
@@ -146,7 +152,7 @@ func TestRestartAtEveryCheckpoint(t *testing.T) {
 		}
 		return result{Verdict: rollout.Reject, Reason: "unhealthy"}, nil
 	}}
-	b := rollout.Batch[string]{Targets: []string{"a", "b"}, Actions: []rollout.Action{{Name: "install", Scope: rollout.PerTarget}}, Window: time.Minute, OnFailure: rollout.RollbackAndPause, RollbackScope: rollout.PerTarget}
+	b := rollout.Batch[string]{Targets: []string{"a", "b"}, Actions: []rollout.Action{{Name: installAction, Scope: rollout.PerTarget}}, Window: time.Minute, OnFailure: rollout.RollbackAndPause, RollbackScope: rollout.PerTarget}
 	p := rollout.Plan[string]{Batches: []rollout.Batch[string]{b}, StartAt: clk.Now().Add(time.Hour)}
 	e := newEngine(t, j, h, o)
 	startOnce(ctx, t, e, p)
@@ -239,7 +245,7 @@ func TestWaitsAndFailurePolicies(t *testing.T) {
 			return result{Verdict: rollout.Pending, Reason: "insufficient samples"}, nil
 		}, Rollback: pass}
 		e := newEngine(t, j, h, rollout.Config{Clock: clk})
-		b := rollout.Batch[string]{Targets: []string{"a"}, Actions: []rollout.Action{{Name: "install", Timeout: time.Minute}}, Window: time.Second, Grace: time.Second, OnFailure: rollout.RollbackAndEnd}
+		b := rollout.Batch[string]{Targets: []string{"a"}, Actions: []rollout.Action{{Name: installAction, Timeout: time.Minute, Scope: rollout.PerBatch}}, Window: time.Second, Grace: time.Second, OnFailure: rollout.RollbackAndEnd}
 		if err := e.Start(t.Context(), rollout.Plan[string]{Batches: []rollout.Batch[string]{b}}, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -519,5 +525,62 @@ func TestStatusDuringApply(t *testing.T) {
 	}
 	if err := e.Poll(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A paused batch with OnResume: Retry restarts from its precheck, so the
+// hooks of the batch run again in order instead of continuing where it stopped.
+func TestResumeRetryRestartsFromPrecheck(t *testing.T) {
+	ctx := t.Context()
+	j := new(journal)
+	var calls []string
+	prechecks := 0
+	h := hooks{
+		Precheck: func(context.Context, state, *int) (result, error) {
+			prechecks++
+			calls = append(calls, precheckCall)
+			if prechecks == 1 {
+				return result{Verdict: rollout.Reject, Reason: "not ready"}, nil
+			}
+			return result{Verdict: rollout.Pass}, nil
+		},
+		Apply: func(context.Context, state, *int) (result, error) {
+			calls = append(calls, applyCall)
+			return result{Verdict: rollout.Pass}, nil
+		},
+		Sample: pass,
+	}
+	e := newEngine(t, j, h, rollout.Config{})
+	b := rollout.Batch[string]{Targets: []string{"a"}, Actions: []rollout.Action{{Name: installAction, Scope: rollout.PerBatch}}, OnResume: rollout.Retry}
+	if err := e.Start(ctx, rollout.Plan[string]{Batches: []rollout.Batch[string]{b}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	paused := status(ctx, t, e)
+	if paused.Phase != rollout.Paused || !slices.Equal(calls, []string{precheckCall}) {
+		t.Fatalf("after a rejected precheck: %+v, calls %v", paused, calls)
+	}
+	if err := e.Advance(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resumed := status(ctx, t, e)
+	if resumed.Phase != rollout.Precheck || resumed.Batch != paused.Batch || resumed.Attempt != paused.Attempt+1 {
+		t.Fatalf("resume must re-enter the same batch at its precheck with a new attempt: %+v after %+v", resumed, paused)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("Advance ran hooks itself: %v", calls)
+	}
+	for range 10 {
+		if status(ctx, t, e).Phase == rollout.Done {
+			break
+		}
+		if err := e.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status(ctx, t, e).Phase != rollout.Done || !slices.Equal(calls, []string{precheckCall, precheckCall, applyCall}) {
+		t.Fatalf("final %+v, calls %v: want the precheck again before the apply", status(ctx, t, e), calls)
 	}
 }
