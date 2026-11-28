@@ -58,6 +58,8 @@ The default failure policy pauses. Advance retries that batch unless its OnResum
 
 ## Optional helpers
 
+Package `rollout/jsonstore` adapts a raw byte slot (a table row, a file) to `rollout.Store`. `jsonstore.New` takes a `Config` whose `Load` returns the stored bytes and a `Save` bound to the revision it read. The package owns the one JSON encoding of `State` (`Marshal`, `Unmarshal`), rejects rows without a run ID with `ErrCorrupt` (which also matches `rollout.ErrInvalid`), and passes `Save` a `Change` holding the previous state, the next state and the encoded bytes. `Save` still compares the revision and runs the optional `write` in the same transaction. `OnCommit` runs after a successful save, and `Latest` decodes the newest checkpoint seen without touching storage.
+
 Package `rollout/gate` is a helper for samplers: `Threshold.Compare` compares categorized failure counts over unequal windows, with additive slack and a minimum sample count.
 
 Package `rollout/schedule` keeps future starts in a shared revision-checked list when several operations compete for the same slot. A `Scheduler` works over a `Store` (or a `LoadFunc`). `Reserve` adds one entry per ID and `CheckReserve` reports whether it would succeed, `Fire` claims each due start and records its outcome, and `Cancel` removes an entry. If the receiver cannot acknowledge a dispatch, the claim and its `LastError` stay visible for reconciliation.
