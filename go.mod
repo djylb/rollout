@@ -2,4 +2,4 @@ module github.com/djylb/rollout
 
 go 1.27
 
-require github.com/djylb/timeshim v0.0.0-20261205172209-dd4a81d840f3
+require github.com/djylb/timeshim v0.0.0-20261210142930-56de6c86212d
