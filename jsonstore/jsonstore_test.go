@@ -26,26 +26,26 @@ const runID = "run-1"
 type slot struct {
 	mu  sync.Mutex
 	raw []byte
-	rev int
+	rev uint64
 }
 
-func (r *slot) load(_ context.Context) ([]byte, jsonstore.Save[string, int], error) {
+func (r *slot) load(_ context.Context) (jsonstore.Snapshot, jsonstore.Save[string, int], error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rev := r.rev
-	return r.raw, func(ctx context.Context, c change, write func(context.Context) error) error {
+	return jsonstore.Snapshot{Raw: r.raw, Revision: rev}, func(ctx context.Context, c change, write func(context.Context) error) (uint64, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.rev != rev {
-			return errStale
+			return 0, errStale
 		}
 		if write != nil {
 			if err := write(ctx); err != nil {
-				return err
+				return 0, err
 			}
 		}
 		r.raw, r.rev = c.Raw, r.rev+1
-		return nil
+		return r.rev, nil
 	}, nil
 }
 
@@ -104,7 +104,9 @@ func TestNewValidates(t *testing.T) {
 	if _, err := jsonstore.New(jsonstore.Config[string, int]{}); !errors.Is(err, rollout.ErrInvalid) {
 		t.Fatal(err)
 	}
-	s, err := jsonstore.New(jsonstore.Config[string, int]{Load: func(context.Context) ([]byte, jsonstore.Save[string, int], error) { return nil, nil, nil }})
+	s, err := jsonstore.New(jsonstore.Config[string, int]{Load: func(context.Context) (jsonstore.Snapshot, jsonstore.Save[string, int], error) {
+		return jsonstore.Snapshot{}, nil, nil
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +132,11 @@ func TestCommitIsBoundToLoadedRevision(t *testing.T) {
 	if err = first(ctx, next, nil); err != nil {
 		t.Fatal(err)
 	}
-	if string(r.raw) != golden || len(seen) != 1 || seen[0].Prev.RunID != "" || seen[0].Next.RunID != runID || string(seen[0].Raw) != golden {
+	if len(seen) != 1 {
+		t.Fatalf("got %d callbacks", len(seen))
+	}
+	prev, err = seen[0].Prev()
+	if err != nil || prev.RunID != "" || string(r.raw) != golden || seen[0].Next.RunID != runID || string(seen[0].Raw) != golden {
 		t.Fatalf("raw=%s seen=%+v", r.raw, seen)
 	}
 	if err = stale(ctx, next, nil); !errors.Is(err, errStale) || len(seen) != 1 {
@@ -183,12 +189,14 @@ func TestEngineResumesThroughStore(t *testing.T) {
 }
 
 func ExampleStore() {
-	var row []byte // the application's storage for one slot
+	var row []byte
+	var revision uint64 // the application's storage for one slot
 	store, err := jsonstore.New(jsonstore.Config[string, string]{
-		Load: func(context.Context) ([]byte, jsonstore.Save[string, string], error) {
-			return row, func(_ context.Context, c jsonstore.Change[string, string], _ func(context.Context) error) error {
+		Load: func(context.Context) (jsonstore.Snapshot, jsonstore.Save[string, string], error) {
+			return jsonstore.Snapshot{Raw: row, Revision: revision}, func(_ context.Context, c jsonstore.Change[string, string], _ func(context.Context) error) (uint64, error) {
 				row = c.Raw // a real store compares its revision and runs write in one transaction
-				return nil
+				revision++
+				return revision, nil
 			}, nil
 		},
 	})
@@ -210,4 +218,225 @@ func ExampleStore() {
 	s, _ := store.Latest()
 	fmt.Println(s.Phase, s.Data)
 	// Output: done 2.0
+}
+
+func TestLatestAfterOverlappingCommits(t *testing.T) {
+	ctx := t.Context()
+	r := new(slot)
+	var store *jsonstore.Store[string, int]
+	load := func(ctx context.Context) (jsonstore.Snapshot, jsonstore.Save[string, int], error) {
+		snap, save, err := r.load(ctx)
+		return snap, func(ctx context.Context, c change, write func(context.Context) error) (uint64, error) {
+			saved, saveErr := save(ctx, c, write)
+			if saveErr != nil {
+				return 0, saveErr
+			}
+			if c.Next.Data == 1 {
+				// A second writer commits while the first Save is returning.
+				next, commit, loadErr := store.Load(ctx)
+				if loadErr != nil {
+					return 0, loadErr
+				}
+				next.Data++
+				return saved, commit(ctx, next, nil)
+			}
+			return saved, nil
+		}, err
+	}
+	var err error
+	store, err = jsonstore.New(jsonstore.Config[string, int]{Load: load})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, commit, err := store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = commit(ctx, state{RunID: runID, Data: 1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if latest, latestErr := store.Latest(); latestErr != nil || latest.Data != 2 {
+		t.Fatal(latest, latestErr)
+	}
+}
+
+func TestPreviousCheckpointIsDetached(t *testing.T) {
+	ctx := t.Context()
+	r := &slot{raw: []byte(golden)}
+	s := newStore(t, r, func(_ context.Context, c change) {
+		prev, err := c.Prev()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := prev.Current().Targets[0]; got != "a" {
+			t.Errorf("previous target = %q", got)
+		}
+	})
+	next, commit, err := s.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Current().Targets[0] = "updated"
+	if err = commit(ctx, next, nil); err != nil {
+		t.Fatal(err)
+	}
+	clear(r.raw)
+	if latest, latestErr := s.Latest(); latestErr != nil || latest.Current().Targets[0] != "updated" {
+		t.Fatal(latest, latestErr)
+	}
+}
+
+func BenchmarkCommit(b *testing.B) {
+	s, err := jsonstore.New(jsonstore.Config[string, int]{Load: new(slot).load})
+	if err != nil {
+		b.Fatal(err)
+	}
+	next := goldenState()
+	ctx := b.Context()
+	for b.Loop() {
+		_, commit, loadErr := s.Load(ctx)
+		if loadErr != nil {
+			b.Fatal(loadErr)
+		}
+		if err = commit(ctx, next, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func FuzzCheckpoint(f *testing.F) {
+	f.Add([]byte(golden))
+	f.Add([]byte(`{"RunID":"run","Data":-9,"Plan":{"Batches":[{"Targets":["a"]}]}}`))
+	f.Add([]byte("null"))
+	f.Add([]byte(`{"RunID":"r","Phase":"done"}`))
+	f.Add([]byte(`{"Phase":"applying"}`))
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		s, err := jsonstore.Unmarshal[string, int](raw)
+		if err != nil {
+			if !errors.Is(err, jsonstore.ErrCorrupt) {
+				t.Fatal(err)
+			}
+			return
+		}
+		if len(raw) == 0 {
+			return
+		}
+		if s.RunID == "" {
+			t.Fatal("accepted checkpoint without run id")
+		}
+		encoded, err := jsonstore.Marshal(s)
+		if err != nil {
+			return
+		}
+		again, err := jsonstore.Unmarshal[string, int](encoded)
+		if err != nil || again.Invocation() != s.Invocation() || again.Data != s.Data {
+			t.Fatal("lost invocation", err)
+		}
+	})
+}
+
+func TestRevisionOrderAndContract(t *testing.T) {
+	var raw []byte
+	var rev, saved uint64
+	var called, notified bool
+	s, err := jsonstore.New(jsonstore.Config[string, int]{Load: func(context.Context) (jsonstore.Snapshot, jsonstore.Save[string, int], error) {
+		return jsonstore.Snapshot{Raw: raw, Revision: rev}, func(context.Context, change, func(context.Context) error) (uint64, error) {
+			called = true
+			return saved, nil
+		}, nil
+	}, OnCommit: func(context.Context, change) { notified = true }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []uint8{10, 30, 20} {
+		rev = uint64(n)
+		raw, err = jsonstore.Marshal(state{RunID: runID, Data: int(n)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = s.Load(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if latest, e := s.Latest(); e != nil || latest.Data != 30 {
+		t.Fatal(latest, e)
+	}
+	rev = 30
+	if _, commit, e := s.Load(t.Context()); !errors.Is(e, jsonstore.ErrRevision) || commit != nil {
+		t.Error("accepted reused revision", e)
+	}
+	for _, r := range []uint64{40, ^uint64(0)} {
+		rev, saved = r, r
+		called = false
+		next, commit, e := s.Load(t.Context())
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = commit(t.Context(), next, nil); !errors.Is(e, jsonstore.ErrRevision) || notified {
+			t.Error("accepted invalid save", r, e)
+		}
+		if r == ^uint64(0) && called {
+			t.Error("called Save at exhausted revision")
+		}
+	}
+}
+
+func TestPreviousDataAndCallbackIsolation(t *testing.T) {
+	type data struct {
+		Values map[string]int
+		List   []string
+	}
+	type item = rollout.State[string, data]
+	type update = jsonstore.Change[string, data]
+	raw, err := jsonstore.Marshal(item{RunID: runID, Data: data{Values: map[string]int{"count": 1}, List: []string{"before"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved []byte
+	var store *jsonstore.Store[string, data]
+	var called bool
+	store, err = jsonstore.New(jsonstore.Config[string, data]{
+		Load: func(context.Context) (jsonstore.Snapshot, jsonstore.Save[string, data], error) {
+			snap := jsonstore.Snapshot{Raw: raw, Revision: 10}
+			if saved != nil {
+				snap = jsonstore.Snapshot{Raw: saved, Revision: 20}
+			}
+			return snap, func(_ context.Context, c update, _ func(context.Context) error) (uint64, error) {
+				prev, e := c.Prev()
+				if e != nil || prev.Data.Values["count"] != 1 || prev.Data.List[0] != "before" {
+					t.Fatal(prev, e)
+				}
+				saved = append([]byte(nil), c.Raw...)
+				return 20, nil
+			}, nil
+		},
+		OnCommit: func(ctx context.Context, c update) {
+			called = true
+			clear(c.Raw)
+			latest, e := store.Latest()
+			if e != nil || latest.Data.Values["count"] != 2 {
+				t.Fatal(latest, e)
+			}
+			loaded, _, e := store.Load(ctx)
+			if e != nil || loaded.Data.List[0] != "after" {
+				t.Fatal(loaded, e)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, commit, err := store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(raw)
+	next.Data.Values["count"] = 2
+	next.Data.List[0] = "after"
+	if latest, e := store.Latest(); e != nil || latest.Data.Values["count"] != 1 {
+		t.Fatal(latest, e)
+	}
+	if err = commit(t.Context(), next, nil); err != nil || !called {
+		t.Fatal(err, called)
+	}
 }

@@ -4,10 +4,12 @@
 package jsonstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 
 	"github.com/djylb/rollout"
@@ -16,6 +18,10 @@ import (
 // ErrCorrupt reports a stored checkpoint that cannot be decoded or does not
 // identify a run. It also matches rollout.ErrInvalid.
 var ErrCorrupt = fmt.Errorf("%w: corrupt checkpoint", rollout.ErrInvalid)
+
+// ErrRevision reports a conflicting, exhausted or non-increasing revision.
+// A Save that reports success with an invalid revision may have committed.
+var ErrRevision = fmt.Errorf("%w: inconsistent checkpoint revision", rollout.ErrInvalid)
 
 var errNoRun = errors.New("missing run id")
 
@@ -48,22 +54,38 @@ func Unmarshal[T, D any](raw []byte) (rollout.State[T, D], error) {
 	return s, nil
 }
 
-// Change describes one checkpoint replacement. Prev is the state the commit
-// was bound to and Next the state replacing it; Raw is Marshal(Next).
+// Change describes one checkpoint replacement. Raw is Marshal(Next).
+// Treat Next and Raw as read-only.
 type Change[T, D any] struct {
-	Prev, Next rollout.State[T, D]
-	Raw        []byte
+	Next rollout.State[T, D]
+	Raw  []byte
+	prev []byte
+}
+
+// Prev decodes a private copy of the checkpoint the commit was bound to.
+func (c Change[T, D]) Prev() (rollout.State[T, D], error) {
+	return Unmarshal[T, D](c.prev)
+}
+
+// Snapshot pairs the bytes and revision read atomically from one slot.
+// Raw must remain stable until Store.Load returns. Equal revisions identify
+// identical bytes. An empty slot may have revision zero.
+type Snapshot struct {
+	Raw      []byte
+	Revision uint64
 }
 
 // Save persists a change. It must compare the revision of the Load that
 // returned it, run write (if non-nil) in the same transaction and replace the
 // stored bytes, as rollout.Commit requires. An empty slot needs a create-only
-// save.
-type Save[T, D any] func(ctx context.Context, c Change[T, D], write func(context.Context) error) error
+// save. On success return the new revision committed by this transaction.
+// It must exceed the loaded revision and may skip values. Never wrap it.
+type Save[T, D any] func(ctx context.Context, c Change[T, D], write func(context.Context) error) (revision uint64, err error)
 
 // Load reads the stored bytes of one slot (nil or empty for an empty slot)
-// together with the Save bound to the revision it read.
-type Load[T, D any] func(ctx context.Context) (raw []byte, save Save[T, D], err error)
+// together with its revision and the Save bound to it. Revisions must increase
+// across all writes to the slot, including clearing it and starting a new run.
+type Load[T, D any] func(ctx context.Context) (snapshot Snapshot, save Save[T, D], err error)
 
 // Config configures a Store.
 type Config[T, D any] struct {
@@ -79,7 +101,7 @@ type Config[T, D any] struct {
 // Latest.
 type Store[T, D any] struct {
 	cfg   Config[T, D]
-	cache atomic.Pointer[[]byte]
+	cache atomic.Pointer[Snapshot]
 }
 
 var _ rollout.Store[int, int] = (*Store[int, int])(nil)
@@ -92,46 +114,84 @@ func New[T, D any](cfg Config[T, D]) (*Store[T, D], error) {
 	return &Store[T, D]{cfg: cfg}, nil
 }
 
+// A read or save may return after a newer revision has already been seen.
+// The caller supplies privately owned bytes.
+func (s *Store[T, D]) publish(next *Snapshot) error {
+	for {
+		old := s.cache.Load()
+		if old != nil && old.Revision >= next.Revision {
+			if old.Revision == next.Revision && !bytes.Equal(old.Raw, next.Raw) {
+				return ErrRevision
+			}
+			return nil
+		}
+		if s.cache.CompareAndSwap(old, next) {
+			return nil
+		}
+	}
+}
+
 // Load implements rollout.Store.
 func (s *Store[T, D]) Load(ctx context.Context) (rollout.State[T, D], rollout.Commit[T, D], error) {
-	cached := s.cache.Load()
-	raw, save, err := s.cfg.Load(ctx)
+	snap, save, err := s.cfg.Load(ctx)
 	if err != nil {
 		return rollout.State[T, D]{}, nil, err
 	}
-	state, err := Unmarshal[T, D](raw)
+	state, err := Unmarshal[T, D](snap.Raw)
 	if err != nil {
 		return state, nil, err
 	}
 	if save == nil {
 		return state, nil, fmt.Errorf("%w: jsonstore save missing", rollout.ErrInvalid)
 	}
-	// A slow reader must not replace the result of a concurrent commit.
-	s.cache.CompareAndSwap(cached, &raw)
-	return state, func(ctx context.Context, next rollout.State[T, D], write func(context.Context) error) error {
+	if prev := s.cache.Load(); prev != nil && prev.Revision == snap.Revision {
+		if !bytes.Equal(prev.Raw, snap.Raw) {
+			return state, nil, ErrRevision
+		}
+		return state, s.commit(*prev, save), nil
+	}
+	snap.Raw = bytes.Clone(snap.Raw)
+	if err = s.publish(&snap); err != nil {
+		return state, nil, err
+	}
+	return state, s.commit(snap, save), nil
+}
+
+func (s *Store[T, D]) commit(prev Snapshot, save Save[T, D]) rollout.Commit[T, D] {
+	return func(ctx context.Context, next rollout.State[T, D], write func(context.Context) error) error {
+		if prev.Revision == math.MaxUint64 {
+			return ErrRevision
+		}
 		b, err := Marshal(next)
 		if err != nil {
 			return err
 		}
-		c := Change[T, D]{Prev: state, Next: next, Raw: b}
-		if err = save(ctx, c, write); err != nil {
+		c := Change[T, D]{prev: prev.Raw, Next: next, Raw: b}
+		cached := bytes.Clone(b)
+		newRevision, err := save(ctx, c, write)
+		if err != nil {
 			return err
 		}
-		s.cache.Store(&b)
+		if newRevision <= prev.Revision {
+			return ErrRevision
+		}
+		if err = s.publish(&Snapshot{Raw: cached, Revision: newRevision}); err != nil {
+			return err
+		}
 		if s.cfg.OnCommit != nil {
 			s.cfg.OnCommit(ctx, c)
 		}
 		return nil
-	}, nil
+	}
 }
 
 // Latest decodes a private copy of the newest checkpoint this Store has
 // loaded or committed, without touching storage. Before the first Load it
 // returns the zero State.
 func (s *Store[T, D]) Latest() (rollout.State[T, D], error) {
-	raw := s.cache.Load()
-	if raw == nil {
+	latest := s.cache.Load()
+	if latest == nil {
 		return rollout.State[T, D]{}, nil
 	}
-	return Unmarshal[T, D](*raw)
+	return Unmarshal[T, D](latest.Raw)
 }

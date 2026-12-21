@@ -173,3 +173,46 @@ func (s *State[T, D]) Command() Action {
 	}
 	return b.Actions[s.Action]
 }
+
+// validCursor checks that a checkpoint can identify a step in its phase.
+// In particular, a batch step cannot resume halfway through the target list.
+func (s *State[T, D]) validCursor() bool {
+	if s.RunID == "" || (s.InFlight && s.Phase != Applying && s.Phase != RollingBack) {
+		return false
+	}
+	start := s.Batch == 0 && s.Action == 0 && s.Target == 0
+	switch s.Phase {
+	case Awaiting:
+		return start && s.Plan.ManualStart
+	case Done:
+		return s.Batch == len(s.Plan.Batches) && s.Action == 0 && s.Target == 0
+	default:
+		if len(s.Plan.Batches) == 0 {
+			return start && (s.Phase == Precheck || s.Phase == Aborting || s.Phase == Aborted)
+		}
+		return s.validBatchCursor()
+	}
+}
+
+func (s *State[T, D]) validBatchCursor() bool {
+	b := s.Current()
+	if s.Action < 0 || s.Action >= max(1, len(b.Actions)) || s.Target < 0 || s.Target >= len(b.Targets) {
+		return false
+	}
+	switch s.Phase {
+	case Precheck:
+		return s.Action == 0 && s.Target == 0
+	case Applying:
+		return s.Target == 0 || s.Command().Scope == PerTarget
+	case Observing:
+		return s.Action == max(0, len(b.Actions)-1) && s.Target == 0
+	case RollingBack:
+		return b.OnFailure != Pause && (s.Target == 0 || b.RollbackScope == PerTarget)
+	case RolledBack:
+		return b.OnFailure == RollbackAndEnd && s.Target == 0
+	case Paused, Aborting, Aborted:
+		return s.Target == 0
+	default:
+		return false
+	}
+}

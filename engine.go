@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/djylb/timeshim"
@@ -71,7 +72,8 @@ type Config struct {
 	Interval time.Duration
 	// Enabled reports whether this process may drive the slot now, such as
 	// while it holds the writable primary role. Poll (and so Run) checks it
-	// before every step and stops stepping while it is false; Start,
+	// before every step and stops stepping while it is false. Like hooks,
+	// Enabled may call Status or Wake but must not drive the same engine. Start,
 	// Advance, Abort and Step do not consult it. nil means always enabled.
 	Enabled func() bool
 	// OnIdle runs in Poll instead of stepping while Enabled is false, for
@@ -122,38 +124,30 @@ func (e *Engine[T, D]) load(ctx context.Context) (State[T, D], Commit[T, D], err
 	if err != nil {
 		return s, nil, err
 	}
+	if err = ctx.Err(); err != nil {
+		return s, nil, err
+	}
 	if commit == nil {
 		return s, nil, fmt.Errorf("%w: missing commit", ErrInvalid)
 	}
 	if s.Phase == Idle && s.RunID == "" {
 		return s, commit, nil
 	}
-	if err = e.validate(s.Plan); err != nil {
-		return s, nil, err
-	}
-	if s.RunID == "" || s.Batch < 0 || s.Batch > len(s.Plan.Batches) || s.Action < 0 || s.Target < 0 {
+	if !s.validCursor() {
 		return s, nil, fmt.Errorf("%w: checkpoint cursor", ErrInvalid)
 	}
-	switch s.Phase {
-	case Precheck, Applying, Observing, Paused, RollingBack:
-		if s.Phase == Precheck && len(s.Plan.Batches) == 0 && s.Batch == 0 && s.Target == 0 && s.Action == 0 {
-			break
+	if err = s.Plan.Validate(); err != nil {
+		return s, nil, err
+	}
+	if s.Phase.Active() {
+		if err = e.checkHooks(s.Plan); err != nil {
+			return s, nil, err
 		}
-		b := s.Current()
-		if s.Batch == len(s.Plan.Batches) || s.Action >= max(1, len(b.Actions)) || s.Target >= len(b.Targets) {
-			return s, nil, fmt.Errorf("%w: batch cursor", ErrInvalid)
-		}
-	case Awaiting, Aborting, Aborted, RolledBack, Done:
-	default:
-		return s, nil, fmt.Errorf("%w: phase %q", ErrInvalid, s.Phase)
 	}
 	return s, commit, nil
 }
 
-func (e *Engine[T, D]) validate(p Plan[T]) error {
-	if err := p.Validate(); err != nil {
-		return err
-	}
+func (e *Engine[T, D]) checkHooks(p Plan[T]) error {
 	for _, b := range p.Batches {
 		if b.OnFailure != Pause && e.hooks.Rollback == nil {
 			return fmt.Errorf("%w: rollback hook required", ErrInvalid)
@@ -174,7 +168,10 @@ func (e *Engine[T, D]) Status(ctx context.Context) (State[T, D], error) {
 
 // Start persists a fresh run before any hook fires.
 func (e *Engine[T, D]) Start(ctx context.Context, p Plan[T], data D) error {
-	if err := e.validate(p); err != nil {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if err := e.checkHooks(p); err != nil {
 		return err
 	}
 	if err := e.acquire(ctx); err != nil {
@@ -229,6 +226,9 @@ func (e *Engine[T, D]) Advance(ctx context.Context) error {
 	}
 	now := e.cfg.Clock.Now()
 	if s.Phase == Paused {
+		if s.Attempt == math.MaxUint64 {
+			return fmt.Errorf("%w: attempt counter exhausted", ErrInvalid)
+		}
 		s.Attempt++
 	}
 	s.Action, s.Reason = 0, ""
@@ -458,17 +458,30 @@ func (s *State[T, D]) decide(now time.Time, v Verdict, reason string, changed bo
 // Poll advances until the run needs time, input or operator intervention.
 func (e *Engine[T, D]) Poll(ctx context.Context) error {
 	for {
-		if e.cfg.Enabled != nil && !e.cfg.Enabled() {
+		moved, idle, err := e.pollStep(ctx)
+		if idle {
 			if e.cfg.OnIdle != nil {
 				return e.cfg.OnIdle(ctx)
 			}
 			return nil
 		}
-		moved, err := e.Step(ctx)
 		if err != nil || !moved {
 			return err
 		}
 	}
+}
+
+// Check ownership after waiting for other operations on this engine.
+func (e *Engine[T, D]) pollStep(ctx context.Context) (bool, bool, error) {
+	if err := e.acquire(ctx); err != nil {
+		return false, false, err
+	}
+	defer e.release()
+	if e.cfg.Enabled != nil && !e.cfg.Enabled() {
+		return false, true, nil
+	}
+	moved, err := e.step(ctx, "")
+	return moved, false, err
 }
 
 // Wake coalesces notifications for Run. It never blocks.

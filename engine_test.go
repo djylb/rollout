@@ -584,3 +584,121 @@ func TestResumeRetryRestartsFromPrecheck(t *testing.T) {
 		t.Fatalf("final %+v, calls %v: want the precheck again before the apply", status(ctx, t, e), calls)
 	}
 }
+
+func TestInvalidCheckpoint(t *testing.T) {
+	b := rollout.Batch[string]{Targets: []string{"a", "b"}, Actions: []rollout.Action{{Name: installAction}, {Name: "publish"}}}
+	p := rollout.Plan[string]{Batches: []rollout.Batch[string]{b}}
+	for _, s := range []state{
+		{Phase: rollout.Applying, Target: 1},
+		{Phase: rollout.Observing},
+		{Phase: rollout.RollingBack},
+		{Phase: rollout.Precheck, Action: 1},
+		{Phase: rollout.Aborting, Batch: 1},
+		{Phase: rollout.Awaiting, Batch: 1},
+		{Phase: rollout.Paused, InFlight: true},
+		{Phase: rollout.Done},
+	} {
+		s.Plan, s.RunID = p, "run"
+		raw, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := newEngine(t, &journal{raw: raw}, hooks{Apply: pass, Sample: pass}, rollout.Config{})
+		if _, err = e.Step(t.Context()); !errors.Is(err, rollout.ErrInvalid) {
+			t.Errorf("accepted %+v: %v", s.Invocation(), err)
+		}
+	}
+}
+
+func TestStartAfterRollbackHookRetired(t *testing.T) {
+	ctx := t.Context()
+	j := new(journal)
+	e := newEngine(t, j, hooks{Apply: pass, Sample: pass, Rollback: pass}, rollout.Config{})
+	startOnce(ctx, t, e, rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}, OnFailure: rollout.RollbackAndEnd}}})
+	if err := e.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e = newEngine(t, j, hooks{Apply: pass, Sample: pass}, rollout.Config{})
+	if err := e.Start(ctx, rollout.Plan[string]{}, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPollRechecksOwnershipWhenUnblocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		entered, resume := make(chan struct{}), make(chan struct{})
+		j := new(journal)
+		enabled := true
+		e := newEngine(t, j, hooks{
+			Precheck: func(context.Context, state, *int) (result, error) {
+				close(entered)
+				<-resume
+				return result{Verdict: rollout.Pass}, nil
+			},
+			Apply: record, Sample: pass,
+		}, rollout.Config{Enabled: func() bool { return enabled }})
+		startOnce(ctx, t, e, rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}}}})
+		go func() {
+			if _, err := e.Step(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
+		<-entered
+		go func() {
+			if err := e.Poll(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		enabled = false
+		close(resume)
+		synctest.Wait()
+		if len(j.log) != 0 {
+			t.Fatal("applied after losing ownership")
+		}
+	})
+}
+
+type cancelOnLoad struct {
+	*journal
+	cancel context.CancelFunc
+}
+
+func (j cancelOnLoad) Load(ctx context.Context) (state, rollout.Commit[string, int], error) {
+	s, commit, err := j.journal.Load(ctx)
+	j.cancel()
+	return s, commit, err
+}
+
+func TestCancellationBeforeHook(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	j := new(journal)
+	h := hooks{Apply: pass, Sample: pass, Precheck: func(context.Context, state, *int) (result, error) {
+		t.Error("precheck after cancellation")
+		return result{Verdict: rollout.Pass}, nil
+	}}
+	startOnce(ctx, t, newEngine(t, j, h, rollout.Config{}), rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}}}})
+	e, err := rollout.New(cancelOnLoad{journal: j, cancel: cancel}, h, rollout.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = e.Step(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestAttemptExhausted(t *testing.T) {
+	s := state{RunID: "run", Phase: rollout.Paused, Attempt: ^uint64(0),
+		Plan: rollout.Plan[string]{Batches: []rollout.Batch[string]{{Targets: []string{"a"}}}}}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := &journal{raw: raw}
+	e := newEngine(t, j, hooks{Apply: pass, Sample: pass}, rollout.Config{})
+	if err = e.Advance(t.Context()); !errors.Is(err, rollout.ErrInvalid) || j.rev != 0 {
+		t.Fatal(err, j.rev)
+	}
+}

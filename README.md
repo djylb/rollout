@@ -54,12 +54,21 @@ For an external command, return Dispatch with Pass and supply a Confirm hook. Th
 
 Plan.StartAt delays execution and ManualStart requires explicit release. Zero Window samples immediately. Zero action Timeout waits indefinitely. Pending at a health gate waits up to Grace after the observation window; Hold exempts an external prerequisite from an action timeout. An action or a batch's RollbackScope set to PerTarget checkpoints that step separately for each target in plan order. Data holds application-specific recovery information and diagnostics. The engine commits changes to Data on transitions, or on a waiting result with Changed set. Hooks must treat the supplied state as read-only and limit mutations to the data argument.
 
-The default failure policy pauses. Advance retries that batch unless its OnResume is SkipBatch, which accepts it and proceeds. The clock, poll interval, ownership predicate (Config.Enabled, checked by Poll and Run before every step) and retry error handler are configurable. A nil error handler makes Run return a poll error. Cancellation stops the polling timer and leaves the checkpoint available to the next runner.
+The default failure policy pauses. Advance retries that batch unless its OnResume is SkipBatch, which accepts it and proceeds. The clock, poll interval, ownership predicate (Config.Enabled, checked by Poll and Run before every step) and retry error handler are configurable. Hooks and Enabled may call Status and Wake. They must not drive the same engine recursively. A nil error handler makes Run return a poll error. Cancellation stops the polling timer and leaves the checkpoint available to the next runner.
 
 ## Optional helpers
 
-Package `rollout/jsonstore` adapts a raw byte slot (a table row, a file) to `rollout.Store`. `jsonstore.New` takes a `Config` whose `Load` returns the stored bytes and a `Save` bound to the revision it read. The package owns the one JSON encoding of `State` (`Marshal`, `Unmarshal`), rejects rows without a run ID with `ErrCorrupt` (which also matches `rollout.ErrInvalid`), and passes `Save` a `Change` holding the previous state, the next state and the encoded bytes. `Save` still compares the revision and runs the optional `write` in the same transaction. `OnCommit` runs after a successful save, and `Latest` decodes the newest checkpoint seen without touching storage.
+Package `rollout/jsonstore` adapts a raw byte slot (a table row, a file) to `rollout.Store`. `jsonstore.New` takes a `Config` whose `Load` returns a `jsonstore.Snapshot{Raw: raw, Revision: revision}` and a `Save` bound to that revision. `Save` returns the revision it committed. Revisions must increase across runs, even when clearing a slot. The package owns the one JSON encoding of `State` (`Marshal`, `Unmarshal`), rejects rows without a run ID with `ErrCorrupt` (which also matches `rollout.ErrInvalid`), and passes `Save` a `Change` holding the next state and its encoded bytes. `Change.Prev()` decodes the previous checkpoint on demand. `Save` still compares the revision and runs the optional `write` in the same transaction. `OnCommit` runs after a successful save, and `Latest` decodes the newest checkpoint seen without touching storage.
 
 Package `rollout/gate` is a helper for samplers: `Threshold.Compare` compares categorized failure counts over unequal windows, with additive slack and a minimum sample count.
 
 Package `rollout/schedule` keeps future starts in a shared revision-checked list when several operations compete for the same slot. A `Scheduler` works over a `Store` (or a `LoadFunc`). `Reserve` adds one entry per ID and `CheckReserve` reports whether it would succeed, `Fire` claims each due start and records its outcome, and `Cancel` removes an entry. If the receiver cannot acknowledge a dispatch, the claim and its `LastError` stay visible for reconciliation.
+
+Read bytes and revision together. Keep the bytes stable through `Store.Load`.
+Revisions may skip values, and the same revision must identify the same
+bytes. Fail before committing if the revision would wrap. A zero revision
+is valid for an empty slot. The adapter reports `jsonstore.ErrRevision`
+if a revision conflicts with the cached bytes or a save fails to advance
+the revision. A backend that returned success may already have committed
+the business write. Check storage before retrying. Concurrent `OnCommit`
+callbacks may complete out of order.
